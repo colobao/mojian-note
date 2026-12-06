@@ -3072,6 +3072,12 @@ body.hm-col-resizing * {
 .floating-outline:has(:focus-visible) {
   width: 278px;
 }
+/* 属性面板收起时右缘有竖排「属性」把手（.bpp-handle，占 0–22px），
+   悬浮章节导航默认在右 14px 会压在把手上（0.18.8 截图里看得很明显），
+   有把手时整组左移让开。 */
+body:has(.bpp-handle) .floating-outline {
+  right: 34px;
+}
 .floating-outline-dots {
   display: flex;
   flex: 0 0 28px;

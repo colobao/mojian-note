@@ -9,7 +9,7 @@
 > 上游基线 v0.14.8，在此基础上做了本地化与大量界面 / 交互改造。
 > 不是 HorseMD 官方发行版，也不是 Typora。上游 README 归档在 [`README.upstream.md`](./README.upstream.md)。
 
-- 当前版本：**0.18.6**（见 [`package.json`](./package.json)）
+- 当前版本：**0.18.8**（见 [`package.json`](./package.json)）
 - 平台：Windows x64（Electron 34）
 - 许可证：MIT（[`LICENSE`](./LICENSE)，上游版权与许可原文保留）
 
@@ -17,6 +17,28 @@
 
 画布（浅灰蓝）与纸（白 / 跟随主题 / 米黄·雾蓝·夜）分层，正文居中 860px，纸有 1px 细边与柔和投影；
 源码模式同样是「纸 + 画布」，切换视图不会突然变成一整片白。
+
+以下截图来自本机实际运行（Windows 11，1520×960 视口）：
+
+**主界面 —— 纸 / 画布分层，右侧常驻段落属性面板**
+
+![主界面](./docs/screenshots/01-editor.png)
+
+**页面属性 —— 工具栏「页面」一键打开：纸张、边距、背景、页眉页脚、页码**
+
+![页面属性](./docs/screenshots/02-page-setup.png)
+
+**莫兰迪·暮主题**
+
+![莫兰迪·暮](./docs/screenshots/05-morandi.png)
+
+**暖夜主题**
+
+![暖夜](./docs/screenshots/04-dark.png)
+
+**段落菜单 › 插入 —— 图片 / 音频 / 视频 / 表格 / 公式 / 代码块，右侧是快捷键**
+
+![插入菜单](./docs/screenshots/06-insert-menu.png)
 
 ## 与上游的主要差异
 
