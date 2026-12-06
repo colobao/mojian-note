@@ -89,8 +89,8 @@ npm run test:localnote      # 本地化模块单测
 │     ├─ src/lib/menuHandlers.js 菜单与全局快捷键派发
 │     ├─ src/styles/app.css      全部界面样式（纸/画布、主题、面板）
 │     └─ src/i18n.jsx            中英文文案
-├─ scripts/            单测与 UI 回归脚本（.mjs，Node 直接跑）
-├─ docs/               架构、回归报告、变更记录、截图、上游工作流归档
+├─ scripts/            单测与 UI 回归脚本（.mjs，Node 直接跑）、图标生成脚本
+├─ docs/               架构、回归报告、变更记录、上游工作流归档
 ├─ assets/ build/      图标与 electron-builder 资源
 ├─ server/ website/ guide/ spike/ mobile(ios, android)   上游附带模块，保留
 ├─ Start.bat           一键启动（首次自动构建）

@@ -1,5 +1,13 @@
 # Typora 对齐改动记录
 
+## 0.18.8 — 换成墨笺自己的图标；清掉上游遗留文件
+
+- **新图标**：`scripts/icon/make-linjian-icon.py`（纯几何绘制，可重复生成）出图——暖纸底 + 楷体「墨」+ 右下朱印「笺」，替代上游的马头 MD。一次脚本重算全部：`icon.png`、`build/icon.ico`（16–256 多尺寸）、`build/icons/*.png`、`assets/logo.png`、欢迎页与活动栏的 `logo.png` / `logo-small.png`、`website/assets/icon.png`、`guide/public/icon.png` 与 favicon、`icons/*.webp`。
+  - 原 `scripts/icon/gen.py` 依赖 mac 上的 `iconutil` 和 `final/*.png` 母版，Windows 上跑不了；新脚本用 PIL 直接出 ico，Windows 上一条命令搞定。
+  - 打包后的 exe 图标随之更新（electron-builder 读 `build/icon.ico`）。
+- **删除上游遗留**：`docs/screenshots/*.png`（7 张 HorseMD 界面截图，只被归档的上游 README 引用）、上一轮已清的 `LOCALNOTE-README.md`、一次性探测脚本（`scripts/probe-*`、`scripts/verify-*-cdp`、`scripts/tmp-pdf-tint-check.mjs`、`scripts/toc-diag.mjs`、`scripts/inspect.mjs`）。
+- 打包 `extraResources` 里仍指向已删文件的 `LOCALNOTE-README.md` 条目改为 `README.md`，打包不再有 `file source doesn't exist` 警告。
+
 ## 0.18.7 — 项目链接指向自己的仓库
 
 - 新增 `src/renderer/src/lib/project-links.js`：`repo` / `repoLabel` / `home` / `homeLabel` 四个字段集中管理，以后换仓库或主页只改这一个文件。
