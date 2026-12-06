@@ -6,11 +6,11 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "https://github.com/BND-1/horseMD.git"
+    "url": "https://github.com/colobao/mojian-note.git"
   },
-  "homepage": "https://github.com/BND-1/horseMD#readme",
+  "homepage": "https://github.com/colobao/mojian-note#readme",
   "bugs": {
-    "url": "https://github.com/BND-1/horseMD/issues"
+    "url": "https://github.com/colobao/mojian-note/issues"
   },
   "main": "out/main/index.cjs",
   "type": "module",
@@ -532,8 +532,8 @@
         "to": "LICENSE-HorseMD.txt"
       },
       {
-        "from": "LOCALNOTE-README.md",
-        "to": "LOCALNOTE-README.md"
+        "from": "README.md",
+        "to": "README.md"
       }
     ],
     "icon": "build/icon.ico",

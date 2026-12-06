@@ -7,8 +7,8 @@
 // The user sees (and can edit) the text before copying or opening GitHub.
 
 export const SYNC_REPORT_EVENT = 'hm:sync-report'
-export const ISSUE_NEW_URL = 'https://github.com/BND-1/horseMD/issues/new'
-// The author's WeChat (public: guide/community.md).
+export const ISSUE_NEW_URL = 'https://github.com/colobao/mojian-note/issues/new'
+// 上游作者微信（上游 guide/community.md）；衍生版未使用。
 export const AUTHOR_WECHAT = 'alwaysraiseuplikesun'
 // GitHub answers 414 / truncates far before browsers do; stay well under.
 export const MAX_ISSUE_URL = 7000

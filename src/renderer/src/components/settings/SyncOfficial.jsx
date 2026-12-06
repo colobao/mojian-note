@@ -6,8 +6,9 @@ import { useEffect, useState } from 'react'
 import { Icon } from '../icons.jsx'
 import logo from '../../assets/logo-small.png'
 import { errorMessage } from './SyncEncryption.jsx'
+import { PROJECT_LINKS } from '../../lib/project-links.js'
 
-export const OFFICIAL_ACCOUNT_PAGE = 'https://horsemd.yangsir.net/account'
+export const OFFICIAL_ACCOUNT_PAGE = PROJECT_LINKS.repo
 export const isOfficialConnection = (connection) => connection?.type === 'horsemd'
 
 const formatBytes = (bytes) => {

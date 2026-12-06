@@ -41,11 +41,11 @@ import {
 const execFileAsync = promisify(execFile)
 // Tests point this at a local server (scripts/test-update-ui.mjs).
 const TEST_FEED = process.env.HORSEMD_TEST_UPDATE_FEED || ''
-const FEED = TEST_FEED || 'https://api.github.com/repos/BND-1/horseMD/releases/latest'
+const FEED = TEST_FEED || 'https://api.github.com/repos/colobao/mojian-note/releases/latest'
 // Release assets are downloaded over HTTPS only (a test feed may serve them
 // from 127.0.0.1).
 const allowedUrl = (url) => /^https:\/\//.test(url) || (Boolean(TEST_FEED) && /^http:\/\/127\.0\.0\.1[:/]/.test(url))
-const RELEASES_PAGE = 'https://github.com/BND-1/horseMD/releases'
+const RELEASES_PAGE = 'https://github.com/colobao/mojian-note/releases'
 // A source that sends nothing for this long is dropped for the next one.
 const STALL_MS = 30000
 // Source probe: up to PROBE_BYTES or PROBE_MS from each source at once.

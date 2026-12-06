@@ -1,5 +1,11 @@
 # Typora 对齐改动记录
 
+## 0.18.7 — 项目链接指向自己的仓库
+
+- 新增 `src/renderer/src/lib/project-links.js`：`repo` / `repoLabel` / `home` / `homeLabel` 四个字段集中管理，以后换仓库或主页只改这一个文件。
+- 状态栏右下角 GitHub 图标、主题菜单里的 GitHub 项、设置 › 关于 的「主页 / GitHub」按钮全部改读这份常量，指向 `https://github.com/colobao/mojian-note`；移除指向上游镜像的 Gitee 按钮。
+- 仓库地址类改动需要重新 `npm run build` 才会写进 `out/`（`out/renderer/assets/index-*.js` 里能 grep 到新地址）。
+
 ## 0.18.6 — 源码模式也有了纸与画布；补一批快捷键
 
 - **源码模式的纸 / 画布分层**：此前源码模式是一整块白底，与富文本的「灰蓝画布 + 白纸」不统一。现在 textarea 外面包一层 `.hm-source-frame`（画布色），纸画在它的 `::before` 上：`top:18px`、`width:min(100%, --editor-max-width)`、主题编辑底色 + 页面背景色调、1px 描边、圆角 3px、轻投影；textarea 自己滚动、背景透明，所以滚的只有字，纸不跟着动。左右内边距改成 `max(0,(100% - 860)/2) + 页边距`，正文位置与富文本那张纸对齐（实测：纸 860 宽居中，文字距纸边 60px）。
