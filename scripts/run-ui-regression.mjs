@@ -1,0 +1,853 @@
+import { access } from 'node:fs/promises'
+import { spawn } from 'node:child_process'
+import path from 'node:path'
+import { launchBuiltElectron, stopBuiltElectron } from './lib/electron-test-app.mjs'
+
+const repoRoot = process.cwd()
+const fixture = (...parts) => path.join(repoRoot, 'scripts', 'fixtures', ...parts)
+const realLargeDoc = '/Users/yangtingyi/vibe_everything/置身钉内/MinerU_markdown_置身钉内_14.34.50_2064164636132720640.md'
+const realComputerDoc = '/Users/yangtingyi/vibe_everything/电脑档案.md'
+
+async function exists(file) {
+  try {
+    await access(file)
+    return true
+  } catch {
+    return false
+  }
+}
+
+// A test that never ends must not hold the run: the nightly of 2026-11-16 sat
+// 7.5 hours in the Issues 66-67 session. HM_TEST_TIMEOUT_MS overrides.
+const TEST_TIMEOUT_MS = Number(process.env.HM_TEST_TIMEOUT_MS) || 30 * 60 * 1000
+
+function runNode(script, args = [], env = {}) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [script, ...args], {
+      cwd: repoRoot,
+      env: { ...process.env, ...env },
+      stdio: 'inherit'
+    })
+    let timedOut = false
+    const timer = setTimeout(() => {
+      timedOut = true
+      console.error(`[ui-regression] ${script} still running after ${Math.round(TEST_TIMEOUT_MS / 60000)} min: stopping it`)
+      child.kill('SIGTERM')
+      setTimeout(() => { if (child.exitCode === null) child.kill('SIGKILL') }, 10000).unref()
+    }, TEST_TIMEOUT_MS)
+    child.once('error', (error) => {
+      clearTimeout(timer)
+      reject(error)
+    })
+    child.once('exit', (code, signal) => {
+      clearTimeout(timer)
+      if (timedOut) reject(new Error(`${script} timed out after ${Math.round(TEST_TIMEOUT_MS / 60000)} min`))
+      else if (code === 0) resolve()
+      else reject(new Error(`${script} failed with ${signal || code}`))
+    })
+  })
+}
+
+async function runSession({ name, port, profileDir, appArgs = [], tests }) {
+  console.log(`\n[ui-regression] ${name}`)
+  const app = await launchBuiltElectron({
+    profileDir,
+    port,
+    appArgs
+  })
+  try {
+    for (const test of tests) {
+      await runNode(test.script, test.args || [], {
+        CDP_PORT: String(port),
+        ...(test.env || {})
+      })
+    }
+  } finally {
+    await stopBuiltElectron(app, { removeProfile: true })
+  }
+}
+
+const sessions = [
+  {
+    name: 'issues 57-60: LaTeX, inline code, PDF entry',
+    port: 9480,
+    profileDir: '/tmp/horsemd-ui-regression-57-60',
+    appArgs: [fixture('issues-57-60.md')],
+    tests: [{ script: 'scripts/test-issues-57-60-ui.mjs' }]
+  },
+  {
+    name: 'PDF studio',
+    port: 9481,
+    profileDir: '/tmp/horsemd-ui-regression-pdf',
+    appArgs: [fixture('issues-57-60.md')],
+    tests: [{ script: 'scripts/test-pdf-studio-ui.mjs' }]
+  },
+  {
+    name: 'Review UI',
+    port: 9482,
+    profileDir: '/tmp/horsemd-ui-regression-review',
+    tests: [{ script: 'scripts/test-review-ui.mjs' }]
+  },
+  {
+    name: 'Lightbox',
+    port: 9483,
+    profileDir: '/tmp/horsemd-ui-regression-lightbox',
+    appArgs: [fixture('lightbox-aspect.md')],
+    tests: [{ script: 'scripts/test-lightbox-ui.mjs' }]
+  },
+  {
+    name: 'Issues 66-67: split outline and bold/sidebar shortcuts',
+    port: 9485,
+    profileDir: '/tmp/horsemd-ui-regression-66-67',
+    appArgs: [fixture('outline-split-left.md'), fixture('outline-split-right.md')],
+    tests: [{ script: 'scripts/test-issues-66-67-ui.mjs' }]
+  }
+]
+
+const standalone = [
+  {
+    // Launches its own app (fixed 1280x820 viewport) on CDP_PORT, so it must
+    // not run inside a pre-launched session on the same port.
+    name: 'Table scroll and table controls',
+    script: 'scripts/test-table-scroll-ui.mjs',
+    env: { CDP_PORT: '9484' }
+  },
+  {
+    name: '#181 tables: column lines,「+」at a column / row boundary inserts there, right-click 表格, Mod+Enter / Tab rows, drag column edges',
+    script: 'scripts/test-table-add-ui.mjs'
+  },
+  {
+    name: 'Activity bar toggles the sidebar (VS Code); no collapse button, no status-bar language switch',
+    script: 'scripts/test-activity-bar-toggle-ui.mjs'
+  },
+  {
+    name: 'Theme surfaces: code blocks show the page, Crepe panels follow the theme (all built-in themes)',
+    script: 'scripts/test-theme-surfaces-ui.mjs'
+  },
+  {
+    name: 'Inline tags + toolbar: deletes keep one <kbd>, right-click removes <u> / <kbd>, Mod+U, the toolbar stays and follows its size',
+    script: 'scripts/test-inline-tags-ui.mjs'
+  },
+  {
+    name: 'Source document equivalence, select-all replacement and the dispatch wrapper (pure)',
+    script: 'scripts/test-source-transaction-sync.mjs'
+  },
+  {
+    name: 'Background CDP: no native focus and per-character input',
+    script: 'scripts/test-background-cdp-ui.mjs'
+  },
+  {
+    name: 'Source textarea fidelity: CRLF, BOM, mixed EOL and offset mapping',
+    script: 'scripts/test-source-text-fidelity.mjs'
+  },
+  {
+    name: 'Durability boundary: delayed rich transactions settle before fail-closed recovery',
+    script: 'scripts/test-editor-flush-settle.mjs'
+  },
+  {
+    name: 'Source-sync recovery: persistent ambiguity writes only a separate recovery copy',
+    script: 'scripts/test-source-sync-recovery.mjs'
+  },
+  {
+    name: 'Real IME composition: committed CJK survives source switching',
+    script: 'scripts/test-ime-source-fidelity-ui.mjs'
+  },
+  {
+    name: 'Rich/source pause families: quote marks/soft breaks, table cells, Enter before inline code',
+    script: 'scripts/test-rich-source-pause-families-ui.mjs'
+  },
+  {
+    name: 'Source reprint engine (R1): authored bytes survive structural reprint',
+    script: 'scripts/test-source-reprint-ui.mjs'
+  },
+  {
+    name: 'Empty paragraph source: emptied paragraph keeps its line (Typora parity)',
+    script: 'scripts/test-empty-paragraph-source-ui.mjs'
+  },
+  {
+    name: 'Single tilde: `5~30` ranges stay plain, only ~~x~~ strikes (Typora parity)',
+    script: 'scripts/test-single-tilde-strike-ui.mjs'
+  },
+  {
+    name: 'Full-screen mode: shell hidden, document editable, Esc/shortcut/corner exit',
+    script: 'scripts/test-immersive-mode-ui.mjs'
+  },
+  {
+    name: 'Reading mode (#163): read-only documents, select/copy/find/links work, nothing edits',
+    script: 'scripts/test-reading-mode-ui.mjs'
+  },
+  {
+    name: 'Review markup opens as written: click + source switch keeps the bytes',
+    script: 'scripts/test-review-markup-open-ui.mjs'
+  },
+  {
+    name: 'Links: plain click opens web / #heading / other.md as a tab; link card copy / edit / remove, Mod+K',
+    script: 'scripts/test-link-click-ui.mjs'
+  },
+  {
+    name: 'Highlight over bold (#173): swatches / Mod+Alt+H across bold runs save exact Markdown, no warning',
+    script: 'scripts/test-highlight-bold-ui.mjs'
+  },
+  {
+    name: 'Raw newlines joined into a paragraph become soft breaks (fuzz seed 936)',
+    script: 'scripts/test-textblock-newlines-ui.mjs'
+  },
+  {
+    name: 'Mark combinations: every pair of inline marks in every shape / context / text kind round-trips, reprints, serializes stably',
+    script: 'scripts/test-mark-combinations-ui.mjs'
+  },
+  {
+    name: 'Spec corpus: 676 CommonMark / GFM examples reprint unchanged, edits stay in their block',
+    script: 'scripts/test-spec-corpus-ui.mjs'
+  },
+  {
+    name: 'Projection audit: every repo Markdown file and spec example keeps its meaning when serialized',
+    script: 'scripts/test-projection-audit-ui.mjs'
+  },
+  {
+    name: 'List join: lists an edit makes adjacent join (Typora), authored separate lists stay apart',
+    script: 'scripts/test-list-join-ui.mjs'
+  },
+  {
+    name: 'Image marks: Mod+B / Mod+I on a selected image save the marks, no warning',
+    script: 'scripts/test-image-mark-ui.mjs'
+  },
+  {
+    name: 'Image resize: bare / alt / titled images resized by the handle sync, save and reopen at their size; numeric alt text stays alt text',
+    script: 'scripts/test-image-resize-ui.mjs'
+  },
+  {
+    name: '云同步 services: gallery, service forms, older connections shown as their services',
+    script: 'scripts/test-sync-providers-ui.mjs'
+  },
+  {
+    name: 'Heading folds: view-only, caret never hidden, outline/find open folds, export complete',
+    script: 'scripts/test-heading-fold-ui.mjs'
+  },
+  {
+    name: 'Local version history + recently deleted: save keeps the replaced version, restore (undoable), restore a deleted file',
+    script: 'scripts/test-history-ui.mjs'
+  },
+  {
+    name: '云空间: workspace + cloud trees, ☁ marks, independent folds, watcher after leaving the workspace, stop sync asks',
+    script: 'scripts/test-cloud-space-ui.mjs'
+  },
+  {
+    name: 'Save over an external change (sync): merge different places, conflict copy for the same place',
+    script: 'scripts/test-save-external-merge-ui.mjs'
+  },
+  {
+    name: 'Folded section: copy / cut / block-handle drag carry the folded content, bytes kept',
+    script: 'scripts/test-heading-fold-section-ui.mjs'
+  },
+  {
+    name: 'Closed tabs release their editors (heap snapshot Crepe count)',
+    script: 'scripts/test-closed-tab-memory-ui.mjs'
+  },
+  {
+    name: 'Image pasted into a text paragraph (empty title = no title)',
+    script: 'scripts/test-image-paste-paragraph-ui.mjs'
+  },
+  {
+    name: 'Image pasted on a new empty line (Enter, then paste)',
+    script: 'scripts/test-image-paste-empty-line-ui.mjs'
+  },
+  {
+    name: 'Video / audio / iframe embeds (render, play, drop a file)',
+    script: 'scripts/test-media-embed-ui.mjs'
+  },
+  {
+    name: 'SVG files and inline <svg> (render, lightbox, bytes, PDF/HTML export)',
+    script: 'scripts/test-svg-render-ui.mjs'
+  },
+  {
+    name: '```svg code blocks: 图 | 代码 switch, intrinsic size, export (#166)',
+    script: 'scripts/test-svg-codeblock-ui.mjs'
+  },
+  {
+    name: '$$ math blocks: typing in a slash-menu 公式 block and in LF / CRLF file blocks stays in sync',
+    script: 'scripts/test-math-block-edit-ui.mjs'
+  },
+  {
+    name: 'Paste into a list item (#171): fenced code into a new item, CRLF kept, lists below a nested fence / lone CR compared correctly',
+    script: 'scripts/test-paste-into-list-item-ui.mjs'
+  },
+  {
+    name: 'Plain multi-line text (WeChat) pastes one paragraph per line; Markdown text keeps its meaning',
+    script: 'scripts/test-plain-text-paste-ui.mjs'
+  },
+  {
+    name: 'Images copied from a document in another folder come along (copied into ./assets)',
+    script: 'scripts/test-copy-images-between-docs-ui.mjs'
+  },
+  {
+    name: 'Image folder: ${filename} / ~ expansion, relative links, settings, typora-copy-images-to (pure)',
+    script: 'scripts/test-image-folder.mjs'
+  },
+  {
+    name: 'Where inserted images go (Typora When Insert…): ./assets, ./${filename}.assets, ./, custom, front matter, untitled first save, drop names',
+    script: 'scripts/test-image-save-location-ui.mjs'
+  },
+  {
+    name: 'Image context menu (Typora): copy image / path / open location / default app / save as; local, missing, web, inline svg; reading mode',
+    script: 'scripts/test-image-context-menu-ui.mjs'
+  },
+  {
+    name: 'Multi-window: move / drag a tab into a new window or another window, OS open routing, close and quit confirms, restore',
+    script: 'scripts/test-multi-window-ui.mjs'
+  },
+  {
+    name: 'Settings in their own window: appearance, live sliders, CSS, theme and hovered font reach the document; sync across windows; Esc / Close Tab; off = tab',
+    script: 'scripts/test-settings-window-ui.mjs'
+  },
+  {
+    name: '窗口置顶 (Always on Top) per window: palette / tab menu / top-bar pin (faint off, pressed on) / View menu / user shortcut, secondary on its own, settings window floats with a pinned window',
+    script: 'scripts/test-always-on-top-ui.mjs'
+  },
+  {
+    name: 'Mermaid colours follow the theme (pure): contrast, readable ink, light / dark look, sections / charts, Typora --mermaid-theme, own-theme diagrams',
+    script: 'scripts/test-mermaid-palette.mjs'
+  },
+  {
+    name: 'Mermaid in every theme: 22 diagram types × 6 built-in + 2 custom themes redraw on a switch; labels 4.5:1, connectors / arrowheads 3:1, none outside its diagram',
+    script: 'scripts/test-mermaid-theme-contrast-ui.mjs'
+  },
+  {
+    name: 'Window position / size memory rules (missing monitor, oversized, minimized, full screen)',
+    script: 'scripts/test-window-state.mjs'
+  },
+  {
+    name: 'The main window comes back where and as large as it was closed (real app)',
+    script: 'scripts/test-window-state-ui.mjs'
+  },
+  {
+    name: '<kbd> / <u> / <b> keys and tags are editable in rich mode, bytes kept, adjacent keys stay two',
+    script: 'scripts/test-kbd-edit-ui.mjs'
+  },
+  {
+    name: 'Inline code / <kbd> edges: backticks for mouse and arrows, typing at start / end, IME inside without tearing',
+    script: 'scripts/test-token-edit-ui.mjs'
+  },
+  {
+    name: 'In-app update (#164): prompt, checksum, progress / cancel, background, mirrors',
+    script: 'scripts/test-update-ui.mjs'
+  },
+  {
+    name: 'Update mode (#170): manual never checks, auto downloads quietly and installs on quit, reused download, 已更新到',
+    script: 'scripts/test-update-mode-ui.mjs'
+  },
+  {
+    name: 'Default Markdown editor (#170): Settings › 通用 names the current app, 设为默认',
+    script: 'scripts/test-default-app-ui.mjs'
+  },
+  {
+    name: 'Pandoc export dialog: open file / show in folder / close, failures explained',
+    script: 'scripts/test-pandoc-export-ui.mjs'
+  },
+  {
+    name: 'Pandoc export: Mermaid / SVG figures reach Word, EPUB, LaTeX as rendered PNGs',
+    script: 'scripts/test-pandoc-figures-ui.mjs'
+  },
+  {
+    name: 'PDF / HTML export: image captions, code rows with syntax colours, centred math',
+    script: 'scripts/test-export-fidelity-ui.mjs'
+  },
+  {
+    name: 'Sync diagnostics: 查看详情 on the mismatch toast, editable report, copy, WeChat, prefilled GitHub issue',
+    script: 'scripts/test-sync-report-ui.mjs'
+  },
+  {
+    name: 'Edge hard break in a typed-from-scratch document',
+    script: 'scripts/test-edge-hard-break-scratch-ui.mjs'
+  },
+  {
+    name: 'URL typing: bare URLs and <url> save byte-exact without a pause',
+    script: 'scripts/test-url-typing-ui.mjs'
+  },
+  {
+    name: 'Context copy: tables copy as tab-separated rows with clean HTML',
+    script: 'scripts/test-context-copy-ui.mjs'
+  },
+  {
+    name: 'Find bar open: an edit then a rich→source switch keeps the caret at the edit',
+    script: 'scripts/test-find-open-mode-switch-ui.mjs'
+  },
+  {
+    name: '#151 cell copy: partial cell text copies without the table',
+    script: 'scripts/test-issue-151-cell-copy-ui.mjs'
+  },
+  {
+    name: '#152 table paste: merged cells and pastes inside a cell keep a savable grid',
+    script: 'scripts/test-table-paste-ui.mjs'
+  },
+  {
+    name: 'List / quote partial copy: text inside one paragraph copies without its marker',
+    script: 'scripts/test-list-partial-copy-ui.mjs'
+  },
+  {
+    name: 'List copy: one marker per item when pasted elsewhere (no editor SVG dot; tasks as ☐ / ☑)',
+    script: 'scripts/test-list-marker-copy-ui.mjs'
+  },
+  {
+    name: 'Code-block language picker accepts any typed language name',
+    script: 'scripts/test-codeblock-custom-language-ui.mjs'
+  },
+  {
+    name: 'PDF: a table with blank body rows keeps full row height',
+    script: 'scripts/test-pdf-empty-table-rows-ui.mjs'
+  },
+  {
+    name: 'Typora themes (#154): @import, ?t= fonts, bare element rules, raw <img>, white default page',
+    script: 'scripts/test-custom-theme-typora-base-ui.mjs'
+  },
+  {
+    name: 'Typora parity: image/link paths with bare spaces render; edits keep authored bytes',
+    script: 'scripts/test-spaced-image-path-ui.mjs'
+  },
+  {
+    name: 'CRLF file: Enter in a new or authored code block stays in sync, file stays CRLF',
+    script: 'scripts/test-crlf-code-block-enter-ui.mjs'
+  },
+  {
+    name: 'Yuque export: <font> spans, indented-code lists, in-font breaks edit and save in sync',
+    script: 'scripts/test-yuque-export-edit-ui.mjs'
+  },
+  {
+    name: 'Code-block fold: toolbar/bar toggle, caret entry unfolds, Markdown untouched',
+    script: 'scripts/test-codeblock-fold-ui.mjs'
+  },
+  {
+    name: 'Editable <font>/<span>: caret, partial selection, byte-exact typing, split, bold, anchors',
+    script: 'scripts/test-html-span-edit-ui.mjs'
+  },
+  {
+    name: 'Incremental parse: identical to the full parse under random Markdown edits',
+    script: 'scripts/test-incremental-parse-ui.mjs'
+  },
+  {
+    name: 'Incremental serialization: identical to the full serialization under random edits',
+    script: 'scripts/test-incremental-serialize-ui.mjs'
+  },
+  {
+    name: 'Subscript ~x~ / superscript ^x^: off by default, render, typing, bytes kept',
+    script: 'scripts/test-subsup-ui.mjs'
+  },
+  {
+    name: 'Typed HTML tags become HTML (span pair, void, inline, inside <font>), saved raw',
+    script: 'scripts/test-html-tag-input-ui.mjs'
+  },
+  {
+    name: 'Cloud sync: an upload lock (数据胶囊-style 429) is waited out with progress shown',
+    script: 'scripts/test-sync-throttle-ui.mjs'
+  },
+  {
+    name: 'Cloud sync #161: confirm disabled while syncing, no-answer request times out, reload keeps state',
+    script: 'scripts/test-sync-issue-161-ui.mjs'
+  },
+  {
+    name: 'Sync request timeout and credential-free trace (pure)',
+    script: 'scripts/test-sync-request.mjs'
+  },
+  {
+    name: 'Image host: upload command runs with the login-shell PATH (Finder launch, #160)',
+    script: 'scripts/test-image-host-path-ui.mjs'
+  },
+  {
+    name: 'External change keeps the reader in place (rich in place, source scroll+caret, #158)',
+    script: 'scripts/test-external-reload-position-ui.mjs'
+  },
+  {
+    name: 'F2 rename: inline tree / folder / dialog; open tabs follow tree renames (#156)',
+    script: 'scripts/test-rename-f2-ui.mjs'
+  },
+  {
+    name: 'Outline default level, one-click expand all, Mod+Alt+[ / ], per-doc folds (#122)',
+    script: 'scripts/test-outline-default-level-ui.mjs'
+  },
+  {
+    name: 'Chinese / English document fonts render separately (legacy single font kept)',
+    script: 'scripts/test-font-cjk-latin-ui.mjs'
+  },
+  {
+    name: 'Settings fit a phone screen; typography preview page is padded',
+    script: 'scripts/test-settings-mobile-width-ui.mjs'
+  },
+  {
+    name: 'Blockquote transients: space+Enter, pending text+Enter, empty fill, quote-list tail',
+    script: 'scripts/test-blockquote-transient-trace-regressions-ui.mjs'
+  },
+  {
+    name: 'Blockquote list exit chain: Enter/exit/nested and bullet Backspace (CRLF+BOM)',
+    script: 'scripts/test-blockquote-list-exit-backspace-chain-ui.mjs'
+  },
+  {
+    name: 'Editor-only document changes and journal locality helpers (pure)',
+    script: 'scripts/test-editor-only-document.mjs'
+  },
+  {
+    name: 'List items follow their list type, also after a drop or paste (pure)',
+    script: 'scripts/test-list-type-sync.mjs'
+  },
+  {
+    name: 'Remark marker offset in BOM files (pure)',
+    script: 'scripts/test-remark-marker-bom-fix.mjs'
+  },
+  {
+    name: 'Leading-space sentinel: sentinel + blanks reads back empty (pure)',
+    script: 'scripts/test-leading-space-sentinel.mjs'
+  },
+  {
+    name: 'Auto-save: settings enable, rich/source debounce, external-change guard',
+    script: 'scripts/test-autosave-ui.mjs'
+  },
+  {
+    name: 'Diverged Markdown: paragraph and nested-list edits save directly without normalization',
+    script: 'scripts/test-diverged-ordinary-save-ui.mjs'
+  },
+  {
+    name: 'Issue 93: inline code editing boundaries and literal backticks',
+    script: 'scripts/test-inline-code-ui.mjs'
+  },
+  {
+    name: 'Issue 98: native code copy, Markdown copy, undo, and session restore preference',
+    script: 'scripts/test-issue-98-copy-undo-ui.mjs'
+  },
+  {
+    name: 'Issue 98: disabled session restore still accepts explicit startup files',
+    script: 'scripts/test-session-restore-setting-ui.mjs'
+  },
+  {
+    name: 'Issues 70-72: outline fold state and task list input',
+    script: 'scripts/test-issues-70-72-ui.mjs'
+  },
+  {
+    name: 'Task list: checkbox state saves and survives reopen',
+    script: 'scripts/test-task-list-persistence-ui.mjs'
+  },
+  {
+    name: 'Issues 74-75: inline math deletion and font picker names',
+    script: 'scripts/test-issues-74-75-ui.mjs'
+  },
+  {
+    name: 'Editor style settings: source font and custom CSS preview',
+    script: 'scripts/test-editor-style-settings-ui.mjs'
+  },
+  {
+    name: 'PDF LaTeX: display math prints rendered output',
+    script: 'scripts/test-pdf-latex-ui.mjs'
+  },
+  {
+    name: 'PDF rendered formats: Mermaid and structural Markdown',
+    script: 'scripts/test-pdf-rendered-formats-ui.mjs'
+  },
+  {
+    name: 'Mermaid paste: one clipboard diagram maps to one block and preview',
+    script: 'scripts/test-mermaid-paste-ui.mjs'
+  },
+  {
+    name: 'PDF preview churn: rapid settings stay serialized on a long document',
+    script: 'scripts/test-pdf-preview-churn-ui.mjs'
+  },
+  {
+    name: 'PDF images: local and remote resources stage for printing',
+    script: 'scripts/test-pdf-images-ui.mjs'
+  },
+  {
+    name: 'PDF tables: editor column proportions survive export',
+    script: 'scripts/test-pdf-table-layout-fidelity-ui.mjs'
+  },
+  {
+    name: 'Issue 77: localized rich edits preserve original Markdown spelling',
+    script: 'scripts/test-issue-77-source-preservation-ui.mjs'
+  },
+  {
+    name: 'Paragraph source preservation: compact lines and Enter survive reopen',
+    script: 'scripts/test-paragraph-source-preservation-ui.mjs'
+  },
+  {
+    name: 'New Markdown source fidelity: typed list markers and empty paragraphs',
+    script: 'scripts/test-new-markdown-source-fidelity-ui.mjs'
+  },
+  {
+    name: 'List conversion source fidelity: immediate typing, save, and full reopen',
+    script: 'scripts/test-list-conversion-source-fidelity-ui.mjs'
+  },
+  {
+    name: 'Inline math never forms inside a code block (blur / source switch)',
+    script: 'scripts/test-inline-math-code-ui.mjs'
+  },
+  {
+    name: 'Table whose header row lost its cells: refilled, every row written',
+    script: 'scripts/test-table-empty-header-ui.mjs'
+  },
+  {
+    name: 'Large document: keys typed at a programmatic caret land there (content-visibility)',
+    script: 'scripts/test-cv-caret-ui.mjs'
+  },
+  {
+    name: 'Quit flow traced: clean quit steps, unsaved edit shows the confirm',
+    script: 'scripts/test-quit-trace-ui.mjs'
+  },
+  {
+    name: 'IME composition ending in a code block: later edits still reach the source',
+    script: 'scripts/test-composition-into-code-block-ui.mjs'
+  },
+  {
+    // Outside the list it rotted (it still asked for the retired writers' bytes).
+    name: 'Typed ```text``` stays literal text through source, save and reopen',
+    script: 'scripts/test-literal-triple-backtick-source-ui.mjs'
+  },
+  {
+    // Outside the list it failed unnoticed for the whole P3 stage (a list
+    // whose type was converted joined the task list above it).
+    name: 'List conversion: current level, task lists, a converted list stays its own',
+    script: 'scripts/test-list-conversion-ui.mjs'
+  },
+  // Found stale or broken outside the suite (sweep 2026-11-06); kept here so
+  // they cannot rot again.
+  {
+    name: 'Source + rich split: leading caret, preview menu (read-only, Esc), save, scroll links',
+    script: 'scripts/test-source-rich-split-ui.mjs'
+  },
+  {
+    name: 'Source + preview scroll link: headings / table rows line up both ways (CRLF, tables, code)',
+    script: 'scripts/test-source-rich-split-scroll-ui.mjs'
+  },
+  {
+    name: 'Table math pipes: \\| reads as |, | typed in a cell saved as \\|, table intact',
+    script: 'scripts/test-table-math-pipes-ui.mjs'
+  },
+  {
+    name: 'Table math pipes: parse / write round trip (pure)',
+    script: 'scripts/test-table-math-pipes.mjs'
+  },
+  {
+    name: 'LaTeX delimiters \\( \\) / \\[ \\]: off = unchanged on the spec corpus; on = math nodes (pure)',
+    script: 'scripts/test-latex-delimiters.mjs'
+  },
+  {
+    name: 'LaTeX delimiters: turned on live, edits keep \\( \\) / \\[ \\] byte for byte, reopen, off again',
+    script: 'scripts/test-latex-delimiters-ui.mjs'
+  },
+  {
+    name: 'Pinch zoom: a trackpad pinch magnifies the page (Typora), back to 1x',
+    script: 'scripts/test-pinch-zoom-ui.mjs'
+  },
+  {
+    name: 'Rich list source fidelity: paragraph → Enter → typed dash list',
+    script: 'scripts/test-rich-list-source-preservation-ui.mjs'
+  },
+  {
+    name: 'New document: empty nested list items never write <br />',
+    script: 'scripts/test-list-marker-empty-source-ui.mjs'
+  },
+  {
+    name: 'Diverged list structure: nested ordered marker removal and two-level lift',
+    script: 'scripts/test-diverged-list-structure-ui.mjs'
+  },
+  {
+    name: 'Deletion across a bold run keeps the authored bytes around it',
+    script: 'scripts/test-diverged-delete-source-ui.mjs'
+  },
+  {
+    name: '#139 HTML paste line breaks (CSS white-space, reset spans, CRLF)',
+    script: 'scripts/test-issue-139-line-breaks-ui.mjs'
+  },
+  {
+    name: 'System theme follows the OS light/dark preference',
+    script: 'scripts/test-system-theme-ui.mjs'
+  },
+  {
+    name: 'Block handle: one stable rail; inline HTML spans stay control-free',
+    script: 'scripts/test-block-handle-gutter-ui.mjs'
+  },
+  {
+    name: 'Inline <font>/<span> keep the block handle in the gutter',
+    script: 'scripts/test-inline-html-block-handle-ui.mjs'
+  },
+  {
+    name: 'Markers typed into list items stay text; outer markers kept (no stray 1) intent)',
+    script: 'scripts/test-list-item-literal-marker-source-ui.mjs'
+  },
+  {
+    name: 'Backtick deletion; successively emptied paragraphs keep their lines',
+    script: 'scripts/test-code-fence-delete-source-ui.mjs'
+  },
+  {
+    name: 'Bullet exit in the middle of a list keeps the sibling list',
+    script: 'scripts/test-bullet-exit-keeps-sibling-ui.mjs'
+  },
+  {
+    name: 'Leading spaces: sentinel spelling, scratch documents, held Space',
+    script: 'scripts/test-leading-space-entity-ui.mjs'
+  },
+  {
+    name: 'Emptied document retyped (Air 2026-11-06): new document and saved file',
+    script: 'scripts/test-emptied-document-retype-ui.mjs'
+  },
+  {
+    name: 'List input intents: reprint runs first, mixed line endings kept (4 rounds, cold reopen)',
+    script: 'scripts/test-family-multicycle-ui.mjs'
+  },
+  {
+    name: 'RS-51: new document empty bullet Backspace keeps the heading gap',
+    script: 'scripts/test-generated-scratch-empty-bullet-backspace-ui.mjs'
+  },
+  {
+    name: 'Fast `1. ` in an empty bullet: literal text, no trailing blank left',
+    script: 'scripts/test-fast-empty-bullet-ordered-input-rule-ui.mjs'
+  },
+  {
+    name: 'RS-63: empty last item joined above keeps the nested `*`',
+    script: 'scripts/test-empty-bullet-after-nested-list-backspace-ui.mjs'
+  },
+  {
+    name: 'RS-86: double Enter in a list keeps it tight',
+    script: 'scripts/test-rapid-double-enter-bullet-exit-before-sibling-ui.mjs'
+  },
+  {
+    name: 'RS-71: nested ordered Enter keeps indentation',
+    script: 'scripts/test-diverged-nested-ordered-enter-ui.mjs'
+  },
+  {
+    name: 'Ordered Enter before a fence keeps ordinal 2',
+    script: 'scripts/test-ordered-enter-before-fence-ui.mjs'
+  },
+  {
+    name: 'Ordered item trailing space then text',
+    script: 'scripts/test-ordered-item-trailing-space-append-ui.mjs'
+  },
+  {
+    name: 'List exit then `- ` joins the list above',
+    script: 'scripts/test-human-list-exit-dash-space-ui.mjs'
+  },
+  {
+    name: 'Empty bullet Backspace merges into the ordered list',
+    script: 'scripts/test-isolated-empty-bullet-backspace-merge-ordered-ui.mjs'
+  },
+  {
+    name: 'Isolated empty ordered item Backspace lifts to a bullet',
+    script: 'scripts/test-isolated-empty-ordered-backspace-lift-ui.mjs'
+  },
+  {
+    name: 'Empty `1) ` lifted into the `+` list (BOM, CRLF)',
+    script: 'scripts/test-list-isolated-empty-ordered-lift-transaction-ui.mjs'
+  },
+  {
+    name: 'Empty bullet + literal `1. ` before a fence',
+    script: 'scripts/test-empty-bullet-literal-ordered-before-fence-ui.mjs'
+  },
+  {
+    name: 'RS-84: cross-list selection delete',
+    script: 'scripts/test-cross-list-selection-delete-empty-bullet-ui.mjs'
+  },
+  {
+    name: 'List item mount keeps a selection made before the next frame',
+    script: 'scripts/test-list-item-mount-selection-ui.mjs'
+  },
+  {
+    name: 'Soft line breaks: visual lines preserve source bytes and explicit hard breaks',
+    script: 'scripts/test-soft-line-breaks-ui.mjs'
+  },
+  {
+    name: 'Mode switch raw offsets: hard breaks, inline atoms, and immediate input',
+    script: 'scripts/test-mode-switch-raw-offset-ui.mjs'
+  },
+  {
+    name: 'Source fidelity audit: heterogeneous Markdown stays byte-local',
+    script: 'scripts/test-source-fidelity-audit-ui.mjs'
+  },
+  {
+    name: 'Large source fidelity: chunked CRLF/BOM document keeps its first rich edit',
+    script: 'scripts/test-large-doc-source-preservation-ui.mjs'
+  },
+  {
+    name: 'Large-document classification and content-visibility gating',
+    script: 'scripts/test-rich-cv-gating.mjs'
+  },
+  {
+    name: 'Issue 79: list spacing follows typography settings',
+    script: 'scripts/test-issue-79-list-spacing-ui.mjs'
+  },
+  {
+    name: 'Issue 82: outline heading sections reorder together',
+    script: 'scripts/test-issue-82-outline-reorder-ui.mjs'
+  }
+]
+
+if (await exists(realLargeDoc)) {
+  sessions.push(
+    {
+      name: 'Large document mode switch 10x',
+      port: 9486,
+      profileDir: '/tmp/horsemd-ui-regression-large-switch',
+      appArgs: [realLargeDoc],
+      tests: [{ script: 'scripts/test-mode-switch-10x.mjs' }]
+    },
+    {
+      name: 'Large document source find',
+      port: 9487,
+      profileDir: '/tmp/horsemd-ui-regression-source-find',
+      appArgs: [realLargeDoc],
+      tests: [{
+        script: 'scripts/test-source-find.mjs',
+        args: ['--mode-switch'],
+        env: { FIND_QUERY: '企业' }
+      }]
+    }
+  )
+} else {
+  console.warn(`[ui-regression] skip real large document: ${realLargeDoc}`)
+}
+
+if (await exists(realComputerDoc)) {
+  sessions.push({
+    name: '电脑档案 mode switch chains',
+    port: 9488,
+    profileDir: '/tmp/horsemd-ui-regression-computer-switch',
+    appArgs: [realComputerDoc],
+    tests: [{
+      script: 'scripts/test-mode-switch-chains.mjs',
+      env: { CHAIN_RATIOS: '0.2,0.5,0.8' }
+    }]
+  })
+} else {
+  console.warn(`[ui-regression] skip real computer document: ${realComputerDoc}`)
+}
+
+// HM_KEEP_GOING=1 runs everything and reports every failure at the end; the
+// default stops at the first failure.
+const keepGoing = process.env.HM_KEEP_GOING === '1'
+const failed = []
+const attempt = async (name, run) => {
+  try {
+    await run()
+  } catch (error) {
+    if (!keepGoing) throw error
+    failed.push(name)
+    console.error(`KEEPGOING-FAIL ${name} ${error?.message || error}`)
+  }
+}
+
+// HM_FROM=<script name part> resumes a stopped run: the sessions and every
+// standalone test before the first matching script are skipped.
+const from = process.env.HM_FROM || ''
+let started = !from
+if (!from) {
+  for (const session of sessions) {
+    await attempt(session.name, () => runSession(session))
+  }
+}
+
+for (const item of standalone) {
+  if (!started && item.script.includes(from)) started = true
+  if (!started) continue
+  console.log(`\n[ui-regression] ${item.name}`)
+  await attempt(item.name, () => runNode(item.script, [], item.env))
+}
+
+if (failed.length) {
+  console.error(`KEEPGOING-SUMMARY failed=${JSON.stringify(failed)}`)
+  process.exit(1)
+}
+console.log(`\nPASS UI regression: ${sessions.length} sessions + ${standalone.length} standalone`)

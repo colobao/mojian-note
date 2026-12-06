@@ -1,0 +1,23 @@
+name: LocalNote Pro Windows
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run test:localnote
+      - run: npm run dist:localnote
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: LocalNotePro-Windows-x64
+          path: dist/win-unpacked/
+          if-no-files-found: error

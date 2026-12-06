@@ -1,0 +1,496 @@
+import { parserCtx, serializerCtx } from '@milkdown/kit/core'
+import { TextSelection } from '@milkdown/prose/state'
+import { Slice } from '@milkdown/prose/model'
+import { copyToClipboard, fireToast } from '../ui.js'
+import { HM_OPEN_DOCUMENT_EVENT, findHeadingByAnchor, scrollHeadingIntoView, splitLinkHash } from '../lib/link-anchor.js'
+import { dirOf, isRelativePath, resolveToFileUrl } from './editor-images.js'
+import { resolveLocalLinkToFileUrl } from './editor-local-links.js'
+import {
+  cloneSelectedCells,
+  copiedMarkdownContent,
+  copiedPlainText,
+  inlineRichStyles,
+  materializeCopiedSoftBreaks,
+  restoreClonedTaskLabels
+} from './editor-copy.js'
+import { attachMdPasteHandler } from './editor-md-paste.js'
+import { markClipboardSource } from './editor-pasted-images.js'
+import { imageFolderFor } from '../lib/image-folder.js'
+import { attachPlainTextDropHandler } from './editor-drop-text.js'
+import { hasStructuredWebHtml } from './editor-web-paste.js'
+import { foldedSelectionRange } from './editor-heading-fold.js'
+import { mountLinkCard } from './editor-link-card.js'
+import { readMermaidCodeSource, renderMermaidForExport } from './editor-mermaid.js'
+
+const decodeLinkText = (value) => {
+  try { return decodeURI(value) } catch { return value }
+}
+
+export function mountEditorContentBindings({
+  view,
+  getDocPath,
+  crepe,
+  cleanups,
+  markUserEdit,
+  insertUploadedImage,
+  prepareRawMarkdownPaste,
+  setZoom,
+  getT,
+  isReadOnly,
+  isDestroyed
+}) {
+  // Typora: a heading anchor jumps inside the document; a Markdown file
+  // opens in HorseMD (and jumps to its anchor); other files open in their
+  // own app; web links in the browser. True when the link was handled.
+  const openHref = (href) => {
+    if (/^(https?:|mailto:)/i.test(href)) {
+      window.api.openExternal(href)
+      return true
+    }
+    const { path: target, anchor: hash } = splitLinkHash(href)
+    if (!target) {
+      if (!hash) return true
+      const heading = findHeadingByAnchor(view.dom, hash)
+      if (heading) scrollHeadingIntoView(heading)
+      else fireToast(String(getT('link.noHeading')).replace('{name}', hash))
+      return true
+    }
+    const fileUrl = resolveLocalLinkToFileUrl(target, getDocPath())
+    if (!fileUrl || !window.api.openFileUrl) return false
+    window.api.openFileUrl(fileUrl, { markdownInApp: true }).then((result) => {
+      if (result?.inApp && result.path) {
+        window.dispatchEvent(new CustomEvent(HM_OPEN_DOCUMENT_EVENT, { detail: { path: result.path, anchor: hash } }))
+      } else if (result && !result.ok && result.error !== 'unsupported') {
+        fireToast(String(getT('link.openFailed')).replace('{name}', decodeLinkText(target)))
+      }
+    }).catch(() => {})
+    return true
+  }
+  // A plain click opens a link (Feishu / Notion / Obsidian); the link card
+  // (editor-link-card.js) edits it. Not opened: a click that ended a text
+  // drag (select to copy), Shift/Alt clicks, double clicks. Touch-only
+  // devices keep the caret on a tap while editing (no hover card there).
+  const touchOnly = ['ios', 'android'].includes(window.api?.platform)
+  // A drag (select to copy) moves between press and release; a click on an
+  // HTML <a> selects its atom node, so the selection itself cannot tell.
+  let pressAt = null
+  const onLinkPress = (event) => { pressAt = { x: event.clientX, y: event.clientY } }
+  const onLinkClick = (event) => {
+    const anchor = event.target.closest?.('a')
+    const href = anchor?.getAttribute('href')
+    if (!href) return
+    // A non-editable region follows <a href> itself; never let it navigate.
+    event.preventDefault()
+    if (!(event.ctrlKey || event.metaKey)) {
+      if (event.button !== 0 || event.shiftKey || event.altKey || event.detail > 1) return
+      if (touchOnly && !isReadOnly?.()) return
+      if (pressAt && Math.hypot(event.clientX - pressAt.x, event.clientY - pressAt.y) > 4) return
+    }
+    if (openHref(href)) event.stopPropagation()
+  }
+
+  // A selection covering a folded heading copies its folded section too
+  // (`foldedSelectionRange`). The hidden blocks are display:none (CodeMirror
+  // renders no lines there), so that copy is built from the document, not
+  // from the DOM selection.
+  const fillClipboard = (event, folded) => {
+    const selection = window.getSelection()
+    const selectedCells = !folded && view.hasFocus() ? cloneSelectedCells(view) : null
+    if (!selectedCells && !folded) {
+      if (!selection || selection.isCollapsed || !view.dom.contains(selection.anchorNode)) return false
+      if (selection.anchorNode?.parentElement?.closest?.('.cm-editor')) return false
+    }
+    try {
+      const wrapper = document.createElement('div')
+      const foldedSlice = folded ? view.state.doc.slice(folded.from, folded.to) : null
+      const range = !foldedSlice && !selectedCells ? selection.getRangeAt(0) : null
+      wrapper.appendChild(foldedSlice
+        ? view.serializeForClipboard(foldedSlice).dom
+        : selectedCells || range.cloneContents())
+      if (range) restoreClonedTaskLabels(wrapper, range)
+      materializeCopiedSoftBreaks(wrapper)
+      // A mid-list selection clones <li> without its list wrapper. Whether the
+      // items were ordered is only visible in the LIVE dom — inspect it before
+      // styling so the re-wrapped clipboard fragment keeps its numbering.
+      const selectionOrderedLists = Boolean(
+        selection?.anchorNode?.parentElement?.closest('ol') ||
+        selection?.focusNode?.parentElement?.closest('ol')
+      )
+      inlineRichStyles(wrapper, { selectionOrderedLists })
+      // Plain text must be derived AFTER the clipboard transform: Milkdown's
+      // in-item marker span ("1.") becomes its own line in the raw clone, so
+      // text-only paste targets showed the number split from its text.
+      const plain = foldedSlice
+        ? copiedPlainText(wrapper, foldedSlice.content.textBetween(0, foldedSlice.content.size, '\n\n'), { layout: true })
+        : copiedPlainText(wrapper, selection?.toString() || '')
+      let serialized = ''
+      if (!view.state.selection.empty) {
+        try {
+          const content = foldedSlice ? foldedSlice.content : copiedMarkdownContent(view.state.selection)
+          const doc = view.state.schema.topNodeType.createAndFill(undefined, content)
+          if (doc) serialized = crepe.editor.ctx.get(serializerCtx)(doc)
+        } catch {}
+      }
+      if (!wrapper.innerHTML.trim() && !plain) return false
+      // 复制纯文本 (editor-context-copy.js): the plain flavor only, so every
+      // paste target gets text without formatting or Markdown.
+      if (view.dom.__hmPlainCopy) {
+        if (!plain) return false
+        event.clipboardData.setData('text/plain', plain)
+        event.preventDefault()
+        return true
+      }
+      event.clipboardData.setData(
+        'text/html',
+        `<div style="font-family:-apple-system,Segoe UI,Roboto,Helvetica,Arial,sans-serif;font-size:15px;line-height:1.7;color:#24292f;">${wrapper.innerHTML}</div>`
+      )
+      event.clipboardData.setData('text/plain', plain)
+      if (typeof serialized === 'string' && serialized) {
+        event.clipboardData.setData('text/markdown', serialized)
+      }
+      event.preventDefault()
+      return true
+    } catch {
+      // Fall back to the browser's default copy behavior.
+      return false
+    }
+  }
+  const onCopy = (event) => {
+    fillClipboard(event, view.hasFocus() || view.dom.contains(window.getSelection()?.anchorNode) ? foldedSelectionRange(view.state) : null)
+  }
+  // Cut of a folded heading takes its section with it (ProseMirror's own cut
+  // would remove the heading alone and leave the content to the heading
+  // before). Read-only views never get here (capture-phase block).
+  const onCut = (event) => {
+    if (!view.editable) return
+    const folded = foldedSelectionRange(view.state)
+    if (!folded || !fillClipboard(event, folded)) return
+    event.stopPropagation()
+    markUserEdit?.()
+    const tr = view.state.tr.delete(folded.from, folded.to)
+    tr.setSelection(TextSelection.near(tr.doc.resolve(Math.min(folded.from, tr.doc.content.size))))
+    view.dispatch(tr.scrollIntoView().setMeta('uiEvent', 'cut'))
+  }
+
+  const imageHandlingActive = (event) =>
+    !event.target.closest?.('.cm-editor, input, textarea, .caption-input')
+  const onPasteImage = (event) => {
+    if (!imageHandlingActive(event)) return
+    // A rich web selection may expose an image file in addition to HTML. Do not
+    // let the single-image path consume the entire article.
+    if (hasStructuredWebHtml(event.clipboardData?.getData('text/html') || '')) return
+    const items = event.clipboardData?.items
+    if (!items) return
+    const imageItem = [...items].find((item) => item.kind === 'file' && item.type.startsWith('image/'))
+    const file = imageItem?.getAsFile()
+    if (!file) return
+    event.preventDefault()
+    event.stopImmediatePropagation()
+    insertUploadedImage(file, true)
+  }
+  const onDropImage = (event) => {
+    if (!imageHandlingActive(event)) return
+    if (insertDroppedMedia(event)) return
+    const files = [...(event.dataTransfer?.files || [])].filter((file) => file.type.startsWith('image/'))
+    if (!files.length) return
+    event.preventDefault()
+    event.stopImmediatePropagation()
+    const at = view.posAtCoords({ left: event.clientX, top: event.clientY })
+    if (at) {
+      const $pos = view.state.doc.resolve(at.pos)
+      view.dispatch(view.state.tr.setSelection(TextSelection.near($pos)))
+    }
+    // Dropped files keep their own names (only clipboard images get a
+    // timestamp); forEach's index used to arrive as `fromClipboard`.
+    files.forEach((file) => insertUploadedImage(file, false))
+  }
+
+  // Typora-style: a dropped video/audio file becomes `<video src="…" controls>`
+  // (relative to the document when it sits beside it). The player itself is
+  // rendered by the html node view.
+  const insertDroppedMedia = (event) => {
+    const files = [...(event.dataTransfer?.files || [])].filter((file) => mediaKindOf(file))
+    if (!files.length || !window.api?.getPathForDroppedFile) return false
+    const tags = files.map((file) => {
+      let path = ''
+      try { path = window.api.getPathForDroppedFile(file) || '' } catch {}
+      if (!path) return ''
+      const tag = mediaKindOf(file)
+      return `<${tag} src="${mediaSrcFor(path, getDocPath()).replace(/&/g, '&amp;').replace(/"/g, '&quot;')}" controls></${tag}>`
+    }).filter(Boolean)
+    if (!tags.length) return false
+    const markdown = tags.join('\n\n')
+    const doc = crepe.editor.ctx.get(parserCtx)(markdown)
+    if (!doc?.content?.size) return false
+    event.preventDefault()
+    event.stopImmediatePropagation()
+    const at = view.posAtCoords({ left: event.clientX, top: event.clientY })
+    if (at) view.dispatch(view.state.tr.setSelection(TextSelection.near(view.state.doc.resolve(at.pos))))
+    try {
+      markUserEdit?.()
+      const { $from, empty } = view.state.selection
+      const tr = view.state.tr
+      if (empty && $from.parent.isTextblock && $from.parent.content.size === 0) {
+        // An empty line: the player takes its place.
+        tr.replaceSelection(new Slice(doc.content, 0, 0))
+      } else {
+        // Inside text: put the player on its own line after the top-level
+        // block instead of splitting the paragraph.
+        tr.insert($from.depth ? $from.after(1) : $from.pos, doc.content)
+      }
+      view.dispatch(tr.scrollIntoView())
+    } catch {}
+    return true
+  }
+
+  let lastImageClick = { src: null, at: 0 }
+  const onImageClick = (event) => {
+    if (event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return
+    if (event.target.closest?.('.caption-input, .operation, .operation-item, .image-resize-handle, button, input, textarea')) return
+    const image = event.target.closest?.('img') || event.target.closest?.('.image-wrapper')?.querySelector?.('img')
+    if (!image || !view.dom.contains(image)) return
+    const src = image.currentSrc || image.getAttribute('src')
+    if (!src) return
+    const now = event.timeStamp || Date.now()
+    if (lastImageClick.src === src && now - lastImageClick.at < 350) {
+      event.preventDefault()
+      setZoom({ type: 'img', src })
+      lastImageClick = { src: null, at: 0 }
+    } else {
+      lastImageClick = { src, at: now }
+    }
+  }
+
+  const onCaptionButton = (event) => {
+    const operation = event.target.closest?.('.milkdown-image-block .operation-item')
+    if (!operation) return
+    const block = operation.closest('.milkdown-image-block')
+    let tries = 0
+    const tryFocus = () => {
+      if (isDestroyed()) return
+      const input = block?.querySelector('input.caption-input')
+      if (input) input.focus()
+      else if (tries++ < 12) setTimeout(tryFocus, 30)
+    }
+    setTimeout(tryFocus, 0)
+  }
+
+  const onCopyButton = async (event) => {
+    const button = event.target.closest?.('.copy-button')
+    if (!button || !view.dom.contains(button)) return
+    const block = button.closest('.milkdown-code-block')
+    if (!block) return
+    event.preventDefault()
+    event.stopImmediatePropagation()
+
+    let node = null
+    try {
+      const pos = view.posAtDOM(block, 0)
+      const $pos = view.state.doc.resolve(pos)
+      const ancestors = []
+      for (let depth = $pos.depth; depth >= 0; depth -= 1) ancestors.push($pos.node(depth))
+      node = [
+        ...ancestors,
+        view.state.doc.nodeAt(pos),
+        $pos.nodeAfter,
+        $pos.nodeBefore
+      ].find((candidate) => candidate?.type?.name === 'code_block')
+    } catch {}
+
+    // CodeMirror virtualizes long documents, so `.cm-line` only represents the
+    // visible window (often about 30–65 lines). If DOM position mapping ever
+    // fails, match the wrapper's document-order index to the full PM node;
+    // never report a successful copy from the partial rendered DOM.
+    if (!node) {
+      const blockIndex = [...view.dom.querySelectorAll('.milkdown-code-block')].indexOf(block)
+      let currentIndex = -1
+      view.state.doc.descendants((candidate) => {
+        if (candidate.type.name !== 'code_block') return true
+        currentIndex += 1
+        if (currentIndex !== blockIndex) return true
+        node = candidate
+        return false
+      })
+    }
+    if (!node) return
+
+    if (!await copyToClipboard(node.textContent, getT('code.copied'))) return
+    button.classList.add('hm-copied')
+    setTimeout(() => button.classList.remove('hm-copied'), 1100)
+  }
+
+  const svgZoom = (clone, size) => {
+    const { width, height } = size
+    clone.removeAttribute('width')
+    clone.removeAttribute('height')
+    clone.style.cssText = ''
+    if (width > 0) clone.setAttribute('width', String(width))
+    if (height > 0) clone.setAttribute('height', String(height))
+    return { type: 'svg', html: clone.outerHTML, width, height }
+  }
+  const drawnZoom = (svg) => {
+    const viewBox = svg.viewBox?.baseVal
+    const rendered = svg.getBoundingClientRect()
+    return svgZoom(svg.cloneNode(true), {
+      width: viewBox?.width || svg.width?.baseVal?.value || rendered.width,
+      height: viewBox?.height || svg.height?.baseVal?.value || rendered.height
+    })
+  }
+  // The lightbox is a white box: a Mermaid diagram opens in Mermaid's own
+  // colours drawn for white (the export rendering), not the copy drawn for
+  // the page — a diagram drawn for a dark theme had light text on the white
+  // box (user report 2026-12-01). The source is the code_block node
+  // (CodeMirror's DOM holds only the visible lines).
+  let mermaidZoomSeq = 0
+  const onMermaidClick = (event) => {
+    const svg = event.target.closest?.('.milkdown-code-block .preview svg')
+    if (!svg || !view.dom.contains(svg)) return
+    const diagram = svg.closest('svg[id^="hm-mermaid-"]')
+    const source = diagram ? readMermaidCodeSource(diagram, view) : ''
+    const seq = ++mermaidZoomSeq
+    if (!source.trim()) {
+      setZoom(drawnZoom(svg))
+      return
+    }
+    const stale = () => seq !== mermaidZoomSeq || isDestroyed?.() || !diagram.isConnected
+    renderMermaidForExport(source).then((svgText) => {
+      if (stale()) return
+      const holder = document.createElement('template')
+      holder.innerHTML = svgText || ''
+      const original = holder.content.querySelector('svg')
+      const box = String(original?.getAttribute('viewBox') || '').trim().split(/[\s,]+/).map(Number)
+      if (!original || box.length !== 4 || !(box[2] > 0) || !(box[3] > 0)) {
+        setZoom(drawnZoom(diagram))
+        return
+      }
+      setZoom(svgZoom(original, { width: box[2], height: box[3] }))
+    }, () => {
+      if (!stale()) setZoom(drawnZoom(diagram))
+    })
+  }
+
+  view.dom.addEventListener('mousedown', onLinkPress, true)
+  view.dom.addEventListener('click', onLinkClick, true)
+  mountLinkCard({ view, cleanups, getT, isReadOnly, markUserEdit, openHref })
+  view.dom.addEventListener('click', onImageClick, true)
+  view.dom.addEventListener('click', onMermaidClick, true)
+  view.dom.addEventListener('click', onCaptionButton)
+  view.dom.addEventListener('click', onCopyButton, true)
+  view.dom.addEventListener('copy', onCopy, true)
+  view.dom.addEventListener('cut', onCut, true)
+  view.dom.addEventListener('paste', onPasteImage, true)
+  view.dom.addEventListener('drop', onDropImage, true)
+  cleanups.push(
+    attachMdPasteHandler(view, (markdown) => {
+      try {
+        return crepe.editor.ctx.get(parserCtx)(markdown)
+      } catch {
+        return null
+      }
+    }, prepareRawMarkdownPaste, markUserEdit, {
+      getDocPath,
+      // Where images pasted from another folder are copied (lib/image-folder.js).
+      getImageFolder: () => {
+        const first = view.state.doc.firstChild
+        return imageFolderFor({ yaml: first?.type.name === 'frontmatter' ? first.attrs.value || '' : '' })
+      },
+      isDestroyed
+    })
+  )
+  // Copies name their document, so a paste into another folder can bring the
+  // images along (editor-pasted-images.js). Bubble phase: after ProseMirror's
+  // own cut / copy handler and after fillClipboard.
+  const onCopySource = (event) => {
+    if (!view.dom.__hmPlainCopy) markClipboardSource(event, getDocPath())
+  }
+  view.dom.addEventListener('copy', onCopySource)
+  view.dom.addEventListener('cut', onCopySource)
+  cleanups.push(() => {
+    view.dom.removeEventListener('copy', onCopySource)
+    view.dom.removeEventListener('cut', onCopySource)
+  })
+  // Plain-text drops insert literal text at the drop point — without this,
+  // ProseMirror's html-flavored block insertion splits the host textblock
+  // (trace-61614: a `<br />` drop split a list item into [empty, text] and
+  // spawned unround-trippable empty blocks → source-sync warning).
+  cleanups.push(attachPlainTextDropHandler(view, markUserEdit))
+  cleanups.push(() => view.dom.removeEventListener('mousedown', onLinkPress, true))
+  cleanups.push(() => view.dom.removeEventListener('click', onLinkClick, true))
+  cleanups.push(() => view.dom.removeEventListener('click', onImageClick, true))
+  cleanups.push(() => view.dom.removeEventListener('click', onMermaidClick, true))
+  cleanups.push(() => view.dom.removeEventListener('click', onCaptionButton))
+  cleanups.push(() => view.dom.removeEventListener('click', onCopyButton, true))
+  cleanups.push(() => view.dom.removeEventListener('copy', onCopy, true))
+  cleanups.push(() => view.dom.removeEventListener('cut', onCut, true))
+  cleanups.push(() => view.dom.removeEventListener('paste', onPasteImage, true))
+  cleanups.push(() => view.dom.removeEventListener('drop', onDropImage, true))
+
+  // Read per image: an untitled document saved for the first time keeps this
+  // editor, and the relative images inserted after that resolve against it.
+  // Also <video>/<audio>/<source> (and a video's poster) from raw-HTML embeds.
+  const fixImage = (image) => {
+    if (image.dataset.hmResolved) return
+    const baseDir = dirOf(getDocPath())
+    // Mark only once something was resolved: an <img> whose src is still a
+    // data:/blob: URL may later be switched to a relative path.
+    for (const attr of image.tagName === 'VIDEO' ? ['src', 'poster'] : ['src']) {
+      const raw = image.getAttribute(attr) || ''
+      const winAbsolute = image.tagName !== 'IMG' && /^[a-zA-Z]:[\\/]/.test(raw)
+      if (!winAbsolute && !isRelativePath(raw)) continue
+      if (!winAbsolute && !baseDir) continue
+      image.dataset.hmResolved = '1'
+      const fileUrl = winAbsolute ? resolveToFileUrl(raw, '') : resolveToFileUrl(baseDir, raw)
+      // Phones: a file URL is not loadable in the web view (capacitor-api.js).
+      image.setAttribute(attr, window.api?.displayUrlForFile?.(fileUrl) ?? fileUrl)
+      // A changed <source> is only picked up when its player reloads.
+      if (image.tagName === 'SOURCE') image.parentElement?.load?.()
+    }
+  }
+  const MEDIA_SELECTOR = 'img, video, audio, source'
+  const scanImages = (root) => {
+    if (root.matches?.(MEDIA_SELECTOR)) fixImage(root)
+    else root.querySelectorAll?.(MEDIA_SELECTOR).forEach(fixImage)
+  }
+  scanImages(view.dom)
+  let imageScanRaf = 0
+  const scheduleImageScan = () => {
+    if (imageScanRaf) return
+    imageScanRaf = requestAnimationFrame(() => {
+      imageScanRaf = 0
+      scanImages(view.dom)
+    })
+  }
+  const imageObserver = new MutationObserver(scheduleImageScan)
+  imageObserver.observe(view.dom, {
+    childList: true,
+    subtree: true,
+    attributes: true,
+    attributeFilter: ['src']
+  })
+  cleanups.push(() => {
+    if (imageScanRaf) cancelAnimationFrame(imageScanRaf)
+    imageObserver.disconnect()
+  })
+}
+
+// Path written into a dropped media tag: relative (forward slashes) when the
+// file is inside the document's folder, otherwise the absolute path.
+export function mediaSrcFor(filePath, docPath) {
+  const file = String(filePath).replace(/\\/g, '/')
+  const base = dirOf(docPath)
+  if (base) {
+    const prefix = base.replace(/\/+$/, '') + '/'
+    const same = /^[a-zA-Z]:/.test(prefix) ? file.toLowerCase().startsWith(prefix.toLowerCase()) : file.startsWith(prefix)
+    if (same) return file.slice(prefix.length)
+  }
+  return file
+}
+
+// 'video' / 'audio' for a dropped media file (by MIME type, else extension).
+const AUDIO_NAME_RE = /\.(?:mp3|m4a|aac|wav|ogg|oga|flac|opus)$/i
+const VIDEO_NAME_RE = /\.(?:mp4|m4v|webm|ogv|mov)$/i
+function mediaKindOf(file) {
+  if (/^audio\//.test(file?.type || '') || AUDIO_NAME_RE.test(file?.name || '')) return 'audio'
+  if (/^video\//.test(file?.type || '') || VIDEO_NAME_RE.test(file?.name || '')) return 'video'
+  return null
+}

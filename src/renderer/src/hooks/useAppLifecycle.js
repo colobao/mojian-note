@@ -1,0 +1,356 @@
+// App lifecycle: session restore + debounced persistence + close-time flush,
+// plus the startup update check, the global toast listener, and first-run
+// onboarding. Extracted verbatim in behavior from App.jsx (phase-2, US-4).
+//
+// `flushSession` is returned because the window-close guard (still in App)
+// calls it synchronously before quitting, so a keystroke inside the per-tab
+// debounce window isn't lost. `update`/`toast`/`dismissUpdate`/`setToast` feed
+// the UpdateToast and transient-toast JSX.
+//
+// Settings/theme apply-effects stay in App (co-located with the theme action
+// callbacks passed to StatusBar); this hook is pure lifecycle.
+//
+// Options:
+//   session        — the loaded session snapshot (loadSession(), stable)
+//   tabs/activePath/workspace/theme/customTheme/lang/recents/sidebarOpen/
+//   sidebarMode    — read by the persistence effect to build the snapshot
+//   openPaths      — used by the restore effect to reopen saved files
+//   isMobile       — onboarding sidebar affordance
+//   tabsRef        — live tabs mirror (restore adds scratch tabs; flush reads it)
+//   setActiveId/setTabs/setSidebarMode/setSidebarOpen/setHome/tRef — restore + onboarding
+import { useCallback, useEffect, useRef, useState } from 'react'
+import { isTabDirty } from '../lib/tab-state.js'
+import { LS, genId, isHeavyDoc, isNewerVersion } from '../paths.js'
+import { HM_TOAST_EVENT } from '../ui.js'
+import { welcomeDoc } from '../onboarding.js'
+import { DEFAULT_LANG } from '../i18n.jsx'
+
+const ONBOARDED_KEY = 'horsemd.onboarded.v1'
+const UPDATE_DISMISS_KEY = 'horsemd.update.dismissed'
+// The version that ran last time: a newer one now = an update was installed.
+const LAST_VERSION_KEY = 'horsemd.lastVersion'
+/* global __APP_VERSION__ */
+const APP_VERSION = typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : ''
+
+// A secondary window's tabs (tab tear-off) as main persists them in
+// userData/windows.json: files by path (re-read at the next start), unsaved
+// untitled documents with their text. Nothing else survives a restart.
+function secondarySessionTabs(list) {
+  const entries = []
+  for (const tab of list) {
+    if (tab.kind === 'settings') continue
+    if (tab.path) entries.push({ path: tab.path, title: tab.title })
+    else if (isTabDirty(tab) && (tab.content || '').trim()) {
+      entries.push({ path: null, title: tab.title, untitledContent: tab.content })
+    }
+  }
+  return entries
+}
+
+export function useAppLifecycle({
+  session,
+  isSecondary = false,
+  tabs,
+  activeId = null,
+  activePath,
+  folderRoots,
+  theme,
+  customTheme,
+  lang,
+  recents,
+  sidebarOpen,
+  sidebarMode,
+  paneWidth,
+  restoreSession,
+  updateMode = 'notify',
+  openPaths,
+  isMobile,
+  tabsRef,
+  setActiveId,
+  setTabs,
+  setSidebarMode,
+  setSidebarOpen,
+  setHome,
+  tRef
+}) {
+  const [update, setUpdate] = useState(null)
+  // Update mode 'auto' (#170): the release downloaded quietly, waiting to be
+  // installed when HorseMD quits (status-bar item; no prompt).
+  const [quietUpdate, setQuietUpdate] = useState(null)
+  // Transient bottom-center toast (e.g. "Copied"), fired via a `hm:toast` event.
+  const [toast, setToast] = useState(null)
+  // Latest session snapshot, kept in a ref so the close/flush path can persist it
+  // synchronously without waiting on the debounced write.
+  const sessionRef = useRef(null)
+  const activeIdRef = useRef(activeId)
+  activeIdRef.current = activeId
+  // A secondary window the user closed: main drops its saved session; a late
+  // pagehide flush must not bring it back.
+  const windowSessionStoppedRef = useRef(false)
+  const stopWindowSession = useCallback(() => { windowSessionStoppedRef.current = true }, [])
+  // Write the latest snapshot now (close / pagehide / debounce all funnel here,
+  // so the persisted shape lives in exactly one place).
+  const flushSession = useCallback(() => {
+    if (isSecondary) {
+      // Only the main window writes minimd.session.v1; a secondary window's
+      // tabs (and bounds) are kept by main in userData/windows.json.
+      if (windowSessionStoppedRef.current || !window.api?.saveWindowSession) return
+      try {
+        const docs = tabsRef.current.filter((t) => t.kind !== 'settings')
+        const entries = secondarySessionTabs(docs)
+        const active = docs.find((t) => t.id === activeIdRef.current) || null
+        const activeEntry = active ? secondarySessionTabs([active])[0] : null
+        const activeIndex = activeEntry
+          ? entries.findIndex((e) => (activeEntry.path ? e.path === activeEntry.path : e.untitledContent === activeEntry.untitledContent && e.title === activeEntry.title))
+          : -1
+        window.api.saveWindowSession({
+          tabs: entries,
+          activePath: active?.path || null,
+          activeIndex: activeIndex >= 0 ? activeIndex : 0,
+          openPaths: docs.map((t) => t.path).filter(Boolean)
+        })
+      } catch {
+        /* serialization failure — skip this snapshot */
+      }
+      return
+    }
+    if (!sessionRef.current) return
+    try {
+      // Patch unsaved-scratch content from the live mirror so a close-time write
+      // captures edits still inside a tab's debounce window. (commitAllLive, run
+      // before this on the close path, already synced tabsRef.current.)
+      const untitled = tabsRef.current
+        .filter((t) => t.kind !== 'settings' && !t.path && isTabDirty(t) && (t.content || '').trim())
+        .map((t) => ({ title: t.title, content: t.content }))
+      localStorage.setItem(LS, JSON.stringify({ ...sessionRef.current, untitled }))
+    } catch {
+      /* quota / serialization failure — skip this snapshot */
+    }
+  }, [tabsRef, isSecondary])
+
+  // Register the launch-file listener before the restore effect below calls
+  // appReady(). Main delivers queued argv/open-file paths immediately on that
+  // signal, so registering this in the later global menu hook races on empty
+  // sessions and can leave a file launch stuck on the welcome document.
+  useEffect(() => {
+    return window.api.onOpenPaths((paths) => openPaths(paths))
+  }, [openPaths])
+
+  // Restore session tabs on first mount. A secondary window gets its tabs from
+  // main instead (App: takeInitialTabs).
+  useEffect(() => {
+    if (isSecondary) return
+    const paths = restoreSession === false ? [] : (session.openPaths || []).filter(Boolean)
+    const untitled = restoreSession === false
+      ? []
+      : (session.untitled || []).filter((u) => u && (u.content || '').trim())
+    // Recreate unsaved scratch tabs (no path) from the last session.
+    const addUntitled = () => {
+      if (!untitled.length) return null
+      const created = untitled.map((u) => ({
+        id: genId(),
+        path: null,
+        title: u.title || tRef.current('tab.untitled'),
+        content: u.content,
+        // No prior save, so the baseline is empty → the tab shows as unsaved.
+        savedContent: '',
+        mtimeMs: null,
+        reloadNonce: 0,
+        heavy: isHeavyDoc(u.content)
+      }))
+      tabsRef.current = [...tabsRef.current, ...created]
+      setTabs((prev) => [...prev, ...created])
+      return created
+    }
+    // Restore silently: skip files that were deleted/moved since last session
+    // without popping an error for each one.
+    if (paths.length) {
+      openPaths(paths, true).then(() => {
+        addUntitled()
+        if (session.activePath) {
+          setTabs((prev) => {
+            const t = prev.find((x) => x.path === session.activePath)
+            if (t) setActiveId(t.id)
+            return prev
+          })
+        }
+        // Restore done — tell main to deliver any argv / open-file queued at
+        // launch LAST, so the freshly opened file wins active tab over the
+        // restored session (#36).
+        window.api.appReady?.()
+      })
+    } else {
+      const created = addUntitled()
+      if (created && created.length) setActiveId(created[0].id)
+      window.api.appReady?.()
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+
+  // --------------------------- persistence -------------------------
+  // Secondary window: report its tabs to main (debounced like the session).
+  useEffect(() => {
+    if (!isSecondary) return undefined
+    const id = setTimeout(flushSession, 400)
+    return () => clearTimeout(id)
+  }, [isSecondary, tabs, activeId, flushSession])
+
+  // Main window: tell main which files it holds, so a file opened again from
+  // Finder / Explorer is routed to the window that already has it.
+  const mainOpenPathsKey = isSecondary ? '' : tabs.map((t) => t.path).filter(Boolean).join('\n')
+  useEffect(() => {
+    if (isSecondary) return
+    window.api.saveWindowSession?.({ openPaths: mainOpenPathsKey ? mainOpenPathsKey.split('\n') : [] })
+  }, [isSecondary, mainOpenPathsKey])
+
+  useEffect(() => {
+    if (isSecondary) return undefined
+    const data = {
+      folderRoots,
+      theme,
+      customTheme,
+      lang,
+      recents,
+      sidebarOpen,
+      sidebarMode,
+      paneWidth,
+      openPaths: tabs.map((t) => t.path).filter(Boolean),
+      // Persist unsaved scratch/new tabs (no path, with edited content) so they
+      // survive a restart — closing the app no longer silently loses them. Only
+      // dirty tabs are stored, so the untouched welcome doc / empty new tabs
+      // don't keep coming back. Saved files are reopened from disk instead.
+      untitled: tabs
+        .filter((t) => t.kind !== 'settings' && !t.path && isTabDirty(t) && (t.content || '').trim())
+        .map((t) => ({ title: t.title, content: t.content })),
+      activePath
+    }
+    sessionRef.current = data
+    // Debounce the write: this effect runs on every keystroke (tabs/content
+    // change), and JSON.stringify-ing the whole session — including the full
+    // text of large unsaved scratch docs — plus a synchronous localStorage write
+    // on every keypress is enough to make typing in big documents stutter. Wait
+    // for a brief pause, then write once. The close path flushes the last edit.
+    const id = setTimeout(flushSession, 400)
+    return () => clearTimeout(id)
+  }, [isSecondary, folderRoots, theme, customTheme, lang, recents, sidebarOpen, sidebarMode, paneWidth, tabs, activePath, flushSession])
+
+  // Flush the pending session snapshot immediately when the window is closing,
+  // so the debounce above never drops the user's last few keystrokes.
+  useEffect(() => {
+    window.addEventListener('pagehide', flushSession)
+    window.addEventListener('beforeunload', flushSession)
+    return () => {
+      window.removeEventListener('pagehide', flushSession)
+      window.removeEventListener('beforeunload', flushSession)
+    }
+  }, [flushSession])
+
+  // ------------------------- update check ---------------------------
+  // At start-up, by Settings › 关于 › 更新方式 (#170): 'notify' prompts
+  // (a version closed with ✕ stays quiet), 'auto' downloads an installable
+  // release without a prompt — main installs it when HorseMD quits; a
+  // release that cannot be installed that way (Linux, a read-only macOS
+  // bundle) or a failed download falls back to the prompt — and 'manual'
+  // checks nothing. Read once: a changed mode applies from the next start.
+  useEffect(() => {
+    // Update check, 已更新到 and the update prompt belong to the main window.
+    if (isSecondary) return undefined
+    let alive = true
+    let timer = null
+    // Installed since the last run (an update): say so briefly.
+    try {
+      const last = localStorage.getItem(LAST_VERSION_KEY)
+      if (APP_VERSION) localStorage.setItem(LAST_VERSION_KEY, APP_VERSION)
+      if (last && APP_VERSION && isNewerVersion(APP_VERSION, last)) {
+        timer = setTimeout(() => {
+          window.dispatchEvent(new CustomEvent(HM_TOAST_EVENT, { detail: { msg: tRef.current('update.updatedTo', { v: APP_VERSION }), duration: 5000 } }))
+        }, 1200)
+      }
+    } catch { /* storage unavailable */ }
+    if (updateMode === 'manual') return () => { alive = false; clearTimeout(timer) }
+    window.api.checkUpdate?.().then(async (r) => {
+      if (!alive || !r?.ok || !r.latest || !isNewerVersion(r.latest, r.current)) return
+      const info = { latest: r.latest, current: r.current, url: r.url, notes: r.notes, name: r.name, download: r.download || null }
+      if (updateMode === 'auto' && r.download?.mode === 'install' && window.api.updateDownload) {
+        const state = await window.api.updateDownload().catch(() => null)
+        if (!alive) return
+        if (state?.status === 'ready' && state.version === r.latest) {
+          setQuietUpdate(info)
+          return
+        }
+      }
+      if (r.latest !== localStorage.getItem(UPDATE_DISMISS_KEY)) setUpdate(info)
+    }).catch(() => {})
+    return () => {
+      alive = false
+      clearTimeout(timer)
+    }
+  }, []) // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Lightweight transient toast (copy feedback, etc.). Any component can fire one
+  // via `fireToast(msg)` from ui.js.
+  useEffect(() => {
+    let timer = null
+    const onToast = (e) => {
+      const d = e?.detail
+      const msg = typeof d === 'string' ? d : d?.msg
+      const sticky = typeof d === 'object' && !!d?.sticky
+      const duration = typeof d === 'object' ? d?.duration : undefined
+      if (!msg) return
+      const action = sticky && typeof d?.action?.run === 'function' && d.action.label ? d.action : null
+      setToast({ msg, key: Date.now() + Math.random(), sticky, action })
+      clearTimeout(timer)
+      // duration wins; otherwise sticky stays until ✕, plain toasts hide quickly.
+      const ms = duration || (sticky ? 0 : 1600)
+      if (ms) timer = setTimeout(() => setToast(null), ms)
+    }
+    window.addEventListener(HM_TOAST_EVENT, onToast)
+    return () => {
+      window.removeEventListener(HM_TOAST_EVENT, onToast)
+      clearTimeout(timer)
+    }
+  }, [])
+
+  const dismissUpdate = useCallback(() => {
+    setUpdate((u) => {
+      if (u) localStorage.setItem(UPDATE_DISMISS_KEY, u.latest)
+      return null
+    })
+  }, [])
+
+  // ------------------------- first-run onboarding ------------------
+  useEffect(() => {
+    if (isSecondary) return
+    if (localStorage.getItem(ONBOARDED_KEY)) return
+    localStorage.setItem(ONBOARDED_KEY, '1')
+    // Only greet on a genuinely fresh start (no restored session — neither saved
+    // files nor unsaved scratch tabs).
+    if (
+      restoreSession !== false &&
+      ((session.openPaths || []).filter(Boolean).length || (session.untitled || []).length)
+    ) return
+    const doc = welcomeDoc(session.lang || DEFAULT_LANG, { mobile: isMobile })
+    const id = genId()
+    setTabs((prev) => [
+      ...prev,
+      { id, path: null, title: doc.title, content: doc.content, savedContent: doc.content, mtimeMs: null, reloadNonce: 0 }
+    ])
+    setActiveId(id)
+    // Land on the Outline (导航条) so the welcome doc's heading hierarchy is
+    // visible right away — the doc is written with a clear H1→H2→H3 structure
+    // to demo the outline (click-to-jump + cursor-follow).
+    setHome(false)
+    setSidebarMode('outline')
+    // Typora parity (batch 2): keep the welcome document centered in the
+    // writing area; the outline is one activity-bar / Ctrl+Shift+L click away.
+    if (!isMobile) setSidebarOpen(false)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+
+  // Hide without remembering the version as dismissed (a download keeps
+  // running) / show again (download finished, or started from Settings).
+  const hideUpdate = useCallback(() => setUpdate(null), [])
+  const showUpdate = useCallback((info) => { if (info?.latest) setUpdate(info) }, [])
+
+  return { update, quietUpdate, dismissUpdate, hideUpdate, showUpdate, toast, setToast, flushSession, stopWindowSession }
+}

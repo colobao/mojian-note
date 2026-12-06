@@ -1,0 +1,4 @@
+User-agent: *
+Allow: /
+
+Sitemap: https://guide.horsemd.yangsir.net/sitemap.xml
