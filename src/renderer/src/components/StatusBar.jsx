@@ -9,6 +9,7 @@ import { usePopover } from '../hooks/usePopover.js'
 import { labelWithShortcut } from '../lib/commands/shortcut-labels.js'
 import { isTabDirty } from '../lib/tab-state.js'
 import { syncSummary } from '../lib/sync-status.js'
+import { PROJECT_LINKS } from '../lib/project-links.js'
 
 function stats(md) {
   const text = (md || '')
@@ -302,7 +303,7 @@ function MobileMore({
           <button
             className="block-menu-item theme-menu-action"
             onClick={() => {
-              window.api.openExternal('https://github.com/BND-1/horseMD')
+              window.api.openExternal(PROJECT_LINKS.repo)
               setOpen(false)
             }}
           >
@@ -612,8 +613,8 @@ export default function StatusBar({
                 once, it took status-bar room; VS Code / Typora). */}
             <button
               className="status-btn"
-              onClick={() => window.api.openExternal('https://github.com/BND-1/horseMD')}
-              title="GitHub — github.com/BND-1/horseMD"
+              onClick={() => window.api.openExternal(PROJECT_LINKS.repo)}
+              title={`GitHub — ${PROJECT_LINKS.repoLabel}`}
             >
               <Icon name="github" size={14} />
             </button>

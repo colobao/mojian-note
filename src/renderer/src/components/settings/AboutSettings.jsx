@@ -1,5 +1,6 @@
 import UpdateChecker from './UpdateChecker.jsx'
 import { UPDATE_MODES } from '../../settings.js'
+import { PROJECT_LINKS } from '../../lib/project-links.js'
 
 const APP_VERSION = typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : ''
 
@@ -42,9 +43,8 @@ export default function AboutSettings({ settings = {}, onUpdateSettings, t }) {
       {window.api.capabilities?.updates !== false && <UpdateChecker t={t} />}
       {onUpdateSettings && window.api.capabilities?.updates !== false && <UpdateModeRow settings={settings} onUpdateSettings={onUpdateSettings} t={t} />}
       <div className="settings-row settings-row-actions">
-        <button className="settings-link-btn" onClick={() => window.api.openExternal('https://horsemd.yangsir.net')}>{t('settings.website')}</button>
-        <button className="settings-link-btn" onClick={() => window.api.openExternal('https://github.com/BND-1/horseMD')}>GitHub</button>
-        <button className="settings-link-btn" onClick={() => window.api.openExternal('https://gitee.com/yty11167/horse-md')}>Gitee</button>
+        <button className="settings-link-btn" onClick={() => window.api.openExternal(PROJECT_LINKS.home)}>{t('settings.website')}</button>
+        <button className="settings-link-btn" onClick={() => window.api.openExternal(PROJECT_LINKS.repo)}>GitHub</button>
       </div>
     </section>
   )
